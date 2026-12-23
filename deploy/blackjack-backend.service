@@ -1,0 +1,15 @@
+[Unit]
+Description=Blackjack Daily Survival Backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/blackjack-backend
+ExecStart=/usr/bin/node /home/pi/blackjack-backend/index.js
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
