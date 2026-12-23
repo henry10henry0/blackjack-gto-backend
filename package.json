@@ -1,0 +1,13 @@
+{
+  "name": "blackjack-backend",
+  "version": "1.0.0",
+  "description": "Standalone zero-dependency Node.js + SQLite backend for Blackjack Daily Survival Mode (Raspberry Pi ready)",
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node index.js"
+  }
+}
