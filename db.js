@@ -52,9 +52,11 @@ export function createDatabase(dbPath) {
       hands_played INTEGER NOT NULL DEFAULT 0,
       game_state_json TEXT NOT NULL,
       started_at TEXT NOT NULL,
-      ended_at TEXT,
-      UNIQUE(user_id, play_date)
+      ended_at TEXT
     );
+
+    CREATE INDEX IF NOT EXISTS idx_daily_runs_user_date
+      ON daily_runs(user_id, play_date, id DESC);
 
     CREATE INDEX IF NOT EXISTS idx_daily_runs_date_status
       ON daily_runs(play_date, status, final_balance DESC);
@@ -92,6 +94,47 @@ export function createDatabase(dbPath) {
       ON server_error_logs(created_at DESC);
   `);
 
+  // 自動無痛遷移：若舊表仍有 UNIQUE(user_id, play_date)，於交易內重建移除並完整保留資料與 id
+  const dailyRunsMeta = db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'daily_runs'"
+  ).get();
+  if (dailyRunsMeta?.sql && /UNIQUE\s*\(\s*user_id\s*,\s*play_date\s*\)/i.test(dailyRunsMeta.sql)) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      db.exec(`
+        BEGIN;
+        CREATE TABLE daily_runs_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL REFERENCES users(id),
+          play_date TEXT NOT NULL,
+          status TEXT NOT NULL,
+          balance REAL NOT NULL,
+          peak_balance REAL NOT NULL,
+          final_balance REAL,
+          hands_played INTEGER NOT NULL DEFAULT 0,
+          game_state_json TEXT NOT NULL,
+          started_at TEXT NOT NULL,
+          ended_at TEXT
+        );
+        INSERT INTO daily_runs_new SELECT * FROM daily_runs;
+        DROP TABLE daily_runs;
+        ALTER TABLE daily_runs_new RENAME TO daily_runs;
+        CREATE INDEX IF NOT EXISTS idx_daily_runs_user_date
+          ON daily_runs(user_id, play_date, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_daily_runs_date_status
+          ON daily_runs(play_date, status, final_balance DESC);
+        CREATE INDEX IF NOT EXISTS idx_daily_runs_alltime
+          ON daily_runs(status, final_balance DESC);
+        COMMIT;
+      `);
+    } catch (err) {
+      try { db.exec('ROLLBACK;'); } catch {}
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
   const stmts = {
     findUserBySub: db.prepare('SELECT * FROM users WHERE google_sub = ?'),
     findUserById: db.prepare('SELECT * FROM users WHERE id = ?'),
@@ -111,7 +154,14 @@ export function createDatabase(dbPath) {
       WHERE status = 'active' AND play_date < ?
     `),
     getRunByUserAndDate: db.prepare(`
-      SELECT * FROM daily_runs WHERE user_id = ? AND play_date = ?
+      SELECT * FROM daily_runs WHERE user_id = ? AND play_date = ? ORDER BY id DESC LIMIT 1
+    `),
+    getTodayRunsSummary: db.prepare(`
+      SELECT
+        COUNT(*) AS cnt,
+        COALESCE(MAX(CASE WHEN status = 'cashed_out' THEN 1 ELSE 0 END), 0) AS has_cashed_out
+      FROM daily_runs
+      WHERE user_id = ? AND play_date = ?
     `),
     insertRun: db.prepare(`
       INSERT INTO daily_runs (
@@ -137,21 +187,39 @@ export function createDatabase(dbPath) {
     `),
     dailyLeaderboard: db.prepare(`
       SELECT
-        r.id AS run_id,
-        r.play_date,
-        r.status,
-        r.final_balance,
-        r.peak_balance,
-        r.hands_played,
-        r.ended_at,
-        u.id AS user_id,
-        u.display_name,
-        u.avatar_url
-      FROM daily_runs r
-      JOIN users u ON u.id = r.user_id
-      WHERE r.play_date = ?
-        AND r.status IN ('cashed_out', 'busted', 'expired')
-      ORDER BY r.final_balance DESC, r.hands_played ASC, r.peak_balance DESC, r.ended_at ASC
+        run_id,
+        play_date,
+        status,
+        final_balance,
+        peak_balance,
+        hands_played,
+        ended_at,
+        user_id,
+        display_name,
+        avatar_url
+      FROM (
+        SELECT
+          r.id AS run_id,
+          r.play_date,
+          r.status,
+          r.final_balance,
+          r.peak_balance,
+          r.hands_played,
+          r.ended_at,
+          u.id AS user_id,
+          u.display_name,
+          u.avatar_url,
+          ROW_NUMBER() OVER (
+            PARTITION BY r.user_id, r.play_date
+            ORDER BY r.final_balance DESC, r.hands_played ASC, r.peak_balance DESC, r.ended_at ASC
+          ) AS rn
+        FROM daily_runs r
+        JOIN users u ON u.id = r.user_id
+        WHERE r.play_date = ?
+          AND r.status IN ('cashed_out', 'busted', 'expired')
+      )
+      WHERE rn = 1
+      ORDER BY final_balance DESC, hands_played ASC, peak_balance DESC, ended_at ASC
       LIMIT ?
     `),
     dailyActiveCount: db.prepare(`
@@ -159,20 +227,38 @@ export function createDatabase(dbPath) {
     `),
     allTimeLeaderboard: db.prepare(`
       SELECT
-        r.id AS run_id,
-        r.play_date,
-        r.status,
-        r.final_balance,
-        r.peak_balance,
-        r.hands_played,
-        r.ended_at,
-        u.id AS user_id,
-        u.display_name,
-        u.avatar_url
-      FROM daily_runs r
-      JOIN users u ON u.id = r.user_id
-      WHERE r.status IN ('cashed_out', 'busted', 'expired')
-      ORDER BY r.final_balance DESC, r.hands_played ASC, r.peak_balance DESC, r.ended_at ASC
+        run_id,
+        play_date,
+        status,
+        final_balance,
+        peak_balance,
+        hands_played,
+        ended_at,
+        user_id,
+        display_name,
+        avatar_url
+      FROM (
+        SELECT
+          r.id AS run_id,
+          r.play_date,
+          r.status,
+          r.final_balance,
+          r.peak_balance,
+          r.hands_played,
+          r.ended_at,
+          u.id AS user_id,
+          u.display_name,
+          u.avatar_url,
+          ROW_NUMBER() OVER (
+            PARTITION BY r.user_id, r.play_date
+            ORDER BY r.final_balance DESC, r.hands_played ASC, r.peak_balance DESC, r.ended_at ASC
+          ) AS rn
+        FROM daily_runs r
+        JOIN users u ON u.id = r.user_id
+        WHERE r.status IN ('cashed_out', 'busted', 'expired')
+      )
+      WHERE rn = 1
+      ORDER BY final_balance DESC, hands_played ASC, peak_balance DESC, ended_at ASC
       LIMIT ?
     `),
     userHistory: db.prepare(`
@@ -188,7 +274,7 @@ export function createDatabase(dbPath) {
         ended_at
       FROM daily_runs
       WHERE user_id = ?
-      ORDER BY play_date DESC
+      ORDER BY play_date DESC, id DESC
       LIMIT ?
     `),
   };
@@ -225,6 +311,14 @@ export function createDatabase(dbPath) {
 
     getRunByUserAndDate(userId, playDate) {
       return stmts.getRunByUserAndDate.get(userId, playDate) || null;
+    },
+
+    getTodayRunsSummary(userId, playDate) {
+      const row = stmts.getTodayRunsSummary.get(userId, playDate);
+      return {
+        count: Number(row?.cnt || 0),
+        hasCashedOut: Boolean(row?.has_cashed_out),
+      };
     },
 
     createDailyRun({ userId, playDate, initialBalance, gameStateJson }) {

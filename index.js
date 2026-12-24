@@ -110,11 +110,22 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
     return db.getUserById(payload.uid);
   }
 
-  function formatRunResponse(run, game) {
+  const DAILY_MAX_RUNS = cfg.DAILY_MAX_RUNS || 3;
+
+  function formatRunResponse(run, game, todaySummary = null) {
+    const runsUsedToday = todaySummary ? todaySummary.count : (run ? 1 : 0);
+    const hasCashedOutToday = Boolean(todaySummary?.hasCashedOut || run?.status === 'cashed_out');
+    const runsRemainingToday = hasCashedOutToday ? 0 : Math.max(0, DAILY_MAX_RUNS - runsUsedToday);
+    const canStartToday = (!run || run.status !== 'active') && !hasCashedOutToday && runsUsedToday < DAILY_MAX_RUNS;
+
     if (!run) {
       return {
         hasRun: false,
-        canStartToday: true,
+        canStartToday,
+        dailyMaxRuns: DAILY_MAX_RUNS,
+        runsUsedToday,
+        runsRemainingToday,
+        hasCashedOutToday,
         rules: {
           initialBalance: cfg.INITIAL_BALANCE,
           minBet: cfg.MIN_BET,
@@ -136,7 +147,11 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
 
     return {
       hasRun: true,
-      canStartToday: false,
+      canStartToday,
+      dailyMaxRuns: DAILY_MAX_RUNS,
+      runsUsedToday,
+      runsRemainingToday,
+      hasCashedOutToday,
       rules: {
         initialBalance: cfg.INITIAL_BALANCE,
         minBet: cfg.MIN_BET,
@@ -369,9 +384,10 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
       // 6. 取得今日生存局狀態（支援斷線無縫續玩）
       if (req.method === 'GET' && pathname === '/api/survival/today') {
         const run = db.getRunByUserAndDate(user.id, today);
+        const summary = db.getTodayRunsSummary(user.id, today);
         return sendJson(req, res, 200, {
           serverDate: today,
-          ...formatRunResponse(run),
+          ...formatRunResponse(run, null, summary),
         });
       }
 
@@ -381,16 +397,27 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
         return sendJson(req, res, 200, { history });
       }
 
-      // 8. 開啟今日生存局（一人一天僅限一次）
+      // 8. 開啟今日生存局（一人一天最多 3 次，選擇見好就收即結束）
       if (req.method === 'POST' && pathname === '/api/survival/start') {
         return await withUserLock(user.id, async () => {
           const existing = db.getRunByUserAndDate(user.id, today);
-          if (existing) {
+          const summary = db.getTodayRunsSummary(user.id, today);
+          if (existing && existing.status === 'active') {
             return sendJson(req, res, 409, {
-              error: existing.status === 'active'
-                ? '今日生存局已在進行中'
-                : '今天已經完成每日生存挑戰，請明天 00:00 後再來！',
-              ...formatRunResponse(existing),
+              error: '今日生存局已在進行中',
+              ...formatRunResponse(existing, null, summary),
+            });
+          }
+          if (summary.hasCashedOut) {
+            return sendJson(req, res, 409, {
+              error: '今日已選擇「見好就收」並鎖定成績，請明天 00:00 後再來！',
+              ...formatRunResponse(existing, null, summary),
+            });
+          }
+          if (summary.count >= DAILY_MAX_RUNS) {
+            return sendJson(req, res, 409, {
+              error: `今日 ${DAILY_MAX_RUNS} 次生存挑戰機會已用完，請明天 00:00 後再來！`,
+              ...formatRunResponse(existing, null, summary),
             });
           }
 
@@ -401,9 +428,10 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
             initialBalance: cfg.INITIAL_BALANCE,
             gameStateJson: serializeGame(game),
           });
+          const updatedSummary = db.getTodayRunsSummary(user.id, today);
           return sendJson(req, res, 201, {
             serverDate: today,
-            ...formatRunResponse(run, game),
+            ...formatRunResponse(run, game, updatedSummary),
           });
         });
       }
@@ -437,9 +465,10 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
           }
 
           const updatedRun = persistAfterRoundMutation(run, game, false);
+          const summary = db.getTodayRunsSummary(user.id, today);
           return sendJson(req, res, 200, {
             serverDate: today,
-            ...formatRunResponse(updatedRun, game),
+            ...formatRunResponse(updatedRun, game, summary),
           });
         });
       }
@@ -473,9 +502,10 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
           }
 
           const updatedRun = persistAfterRoundMutation(run, game, wasSettledBefore);
+          const summary = db.getTodayRunsSummary(user.id, today);
           return sendJson(req, res, 200, {
             serverDate: today,
-            ...formatRunResponse(updatedRun, game),
+            ...formatRunResponse(updatedRun, game, summary),
           });
         });
       }
@@ -510,9 +540,10 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
           });
 
           const updatedRun = db.getRunByUserAndDate(user.id, today);
+          const summary = db.getTodayRunsSummary(user.id, today);
           return sendJson(req, res, 200, {
             serverDate: today,
-            ...formatRunResponse(updatedRun, game),
+            ...formatRunResponse(updatedRun, game, summary),
           });
         });
       }
