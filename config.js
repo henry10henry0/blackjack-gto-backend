@@ -42,6 +42,7 @@ export function createConfig(overrides = {}) {
     JWT_SECRET: overrides.JWT_SECRET ?? process.env.JWT_SECRET ?? 'dev-only-secret-change-in-production',
     GOOGLE_CLIENT_ID: String(overrides.GOOGLE_CLIENT_ID ?? process.env.GOOGLE_CLIENT_ID ?? '').trim(),
     ALLOWED_ORIGIN: String(overrides.ALLOWED_ORIGIN ?? process.env.ALLOWED_ORIGIN ?? '*').trim(),
+    ADMIN_PASSWORD: String(overrides.ADMIN_PASSWORD ?? process.env.ADMIN_PASSWORD ?? '').trim(),
 
     // 每日生存模式固定規則常數
     INITIAL_BALANCE: 1000,

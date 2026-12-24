@@ -2,7 +2,10 @@
 // 輕量化零依賴 REST API Server（專為樹莓派設計，支援跨網域 GitHub Pages 前端）
 
 import http from 'node:http';
-import { pathToFileURL } from 'node:url';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CONFIG } from './config.js';
 import { createDatabase, getTaipeiDateString } from './db.js';
 import { signSessionToken, verifySessionToken, verifyGoogleIdToken } from './auth.js';
@@ -45,6 +48,24 @@ function resolveCorsOrigin(reqOrigin, allowedConfig) {
   const list = allowedConfig.split(',').map((s) => s.trim()).filter(Boolean);
   if (reqOrigin && list.includes(reqOrigin)) return reqOrigin;
   return list[0] || '*';
+}
+
+const BACKEND_DIR = path.dirname(fileURLToPath(import.meta.url));
+const ADMIN_HTML_PATH = path.join(BACKEND_DIR, 'admin.html');
+
+function timingSafeCompare(a, b) {
+  const bufA = Buffer.from(String(a), 'utf8');
+  const bufB = Buffer.from(String(b), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function sendHtml(res, status, html) {
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(html);
 }
 
 export function createSurvivalApp(customConfig = {}, deps = {}) {
@@ -193,13 +214,89 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
         const origin = resolveCorsOrigin(req.headers.origin, cfg.ALLOWED_ORIGIN);
         res.writeHead(204, {
           'Access-Control-Allow-Origin': origin,
-          'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+          'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
           'Access-Control-Allow-Headers': 'Content-Type, Authorization',
           'Access-Control-Max-Age': '86400',
           'Vary': 'Origin',
         });
         res.end();
         return;
+      }
+
+      // 後台管理網站靜態頁
+      if (req.method === 'GET' && (pathname === '/admin' || pathname === '/admin/')) {
+        const html = fs.readFileSync(ADMIN_HTML_PATH, 'utf8');
+        return sendHtml(res, 200, html);
+      }
+
+      // 後台管理 API（需於 .env 設定 ADMIN_PASSWORD）
+      if (pathname.startsWith('/api/admin/')) {
+        if (!cfg.ADMIN_PASSWORD) {
+          return sendJson(req, res, 503, { error: '伺服器尚未設定 ADMIN_PASSWORD，後台功能已停用' });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/admin/login') {
+          const body = await readJsonBody(req);
+          const pwd = String(body.password || '');
+          if (!pwd || !timingSafeCompare(pwd, cfg.ADMIN_PASSWORD)) {
+            return sendJson(req, res, 401, { error: '管理員密碼錯誤' });
+          }
+          const token = signSessionToken({ role: 'admin' }, cfg.JWT_SECRET, 60 * 60 * 24);
+          return sendJson(req, res, 200, { token });
+        }
+
+        // 其餘 /api/admin/* 皆需有效管理員 JWT
+        const authHeader = req.headers.authorization || '';
+        const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+        const adminPayload = match ? verifySessionToken(match[1].trim(), cfg.JWT_SECRET) : null;
+        if (!adminPayload || adminPayload.role !== 'admin') {
+          return sendJson(req, res, 401, { error: '管理員未登入或登入已過期' });
+        }
+
+        const today = getToday();
+        if (req.method === 'GET' && pathname === '/api/admin/overview') {
+          const stats = db.getAdminOverview(today);
+          const mem = process.memoryUsage();
+          return sendJson(req, res, 200, {
+            serverDate: today,
+            nodeVersion: process.version,
+            uptimeSeconds: Math.floor(process.uptime()),
+            memoryRssMb: Number((mem.rss / 1024 / 1024).toFixed(1)),
+            memoryHeapMb: Number((mem.heapUsed / 1024 / 1024).toFixed(1)),
+            ...stats,
+          });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/admin/users') {
+          const search = url.searchParams.get('search') || '';
+          const limit = url.searchParams.get('limit') || 100;
+          return sendJson(req, res, 200, { users: db.getAdminUsers({ search, limit }) });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/admin/runs') {
+          const date = url.searchParams.get('date') || '';
+          const status = url.searchParams.get('status') || '';
+          const limit = url.searchParams.get('limit') || 100;
+          return sendJson(req, res, 200, { runs: db.getAdminRuns({ date, status, limit }) });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/admin/hands') {
+          const runId = url.searchParams.get('runId');
+          const limit = url.searchParams.get('limit') || 100;
+          return sendJson(req, res, 200, { hands: db.getAdminHandLogs({ runId, limit }) });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/admin/errors') {
+          const limit = url.searchParams.get('limit') || 100;
+          return sendJson(req, res, 200, { errors: db.getAdminErrorLogs({ limit }) });
+        }
+
+        if (req.method === 'DELETE' && pathname === '/api/admin/errors') {
+          db.clearAdminErrorLogs();
+          return sendJson(req, res, 200, { ok: true });
+        }
+
+        return sendJson(req, res, 404, { error: '找不到此後台 API 路徑' });
       }
 
       // 每次請求順手將跨日未結算的舊局自動歸零
@@ -429,6 +526,14 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
         return sendJson(req, res, 413, { error: '請求內容過大' });
       }
       console.error('[API Error]', err);
+      db.logServerError({
+        level: 'error',
+        method: req.method,
+        path: req.url,
+        statusCode: 500,
+        message: err?.message || String(err),
+        stack: err?.stack || null,
+      });
       return sendJson(req, res, 500, { error: err.message || '伺服器內部錯誤' });
     }
   });
@@ -439,10 +544,30 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
 // 直接執行 `node index.js` 時啟動 HTTP Server
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
-  const { server, config } = createSurvivalApp();
+  const { server, db, config } = createSurvivalApp();
+  process.on('uncaughtException', (err) => {
+    console.error('[uncaughtException]', err);
+    db.logServerError({
+      level: 'uncaughtException',
+      message: err?.message || String(err),
+      stack: err?.stack || null,
+      statusCode: null,
+    });
+  });
+  process.on('unhandledRejection', (reason) => {
+    const err = reason instanceof Error ? reason : new Error(String(reason));
+    console.error('[unhandledRejection]', err);
+    db.logServerError({
+      level: 'unhandledRejection',
+      message: err.message,
+      stack: err.stack || null,
+      statusCode: null,
+    });
+  });
   server.listen(config.PORT, config.HOST, () => {
     console.log(`[blackjack-backend] Running on http://${config.HOST}:${config.PORT}`);
     console.log(`[blackjack-backend] DB: ${config.DB_PATH}`);
     console.log(`[blackjack-backend] ALLOWED_ORIGIN: ${config.ALLOWED_ORIGIN}`);
+    console.log(`[blackjack-backend] ADMIN_DASHBOARD: ${config.ADMIN_PASSWORD ? '/admin (enabled)' : 'disabled (no ADMIN_PASSWORD)'}`);
   });
 }

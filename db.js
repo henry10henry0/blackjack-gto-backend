@@ -76,6 +76,20 @@ export function createDatabase(dbPath) {
 
     CREATE INDEX IF NOT EXISTS idx_hand_logs_run
       ON hand_logs(run_id, hand_no);
+
+    CREATE TABLE IF NOT EXISTS server_error_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      level TEXT NOT NULL,
+      method TEXT,
+      path TEXT,
+      status_code INTEGER,
+      message TEXT NOT NULL,
+      stack TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_server_error_logs_created
+      ON server_error_logs(created_at DESC);
   `);
 
   const stmts = {
@@ -259,6 +273,210 @@ export function createDatabase(dbPath) {
 
     getUserHistory(userId, limit = 30) {
       return stmts.userHistory.all(userId, limit);
+    },
+
+    logServerError({ level = 'error', method = null, path: reqPath = null, statusCode = 500, message = 'Unknown error', stack = null }) {
+      try {
+        const now = new Date().toISOString();
+        db.prepare(`
+          INSERT INTO server_error_logs (level, method, path, status_code, message, stack, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          String(level),
+          method ? String(method) : null,
+          reqPath ? String(reqPath).slice(0, 500) : null,
+          statusCode == null ? null : Number(statusCode),
+          String(message).slice(0, 2000),
+          stack ? String(stack).slice(0, 8000) : null,
+          now
+        );
+        // 僅保留最新 1000 筆錯誤日誌，避免 SQLite 檔案無限膨脹
+        db.exec(`
+          DELETE FROM server_error_logs
+          WHERE id NOT IN (
+            SELECT id FROM server_error_logs ORDER BY id DESC LIMIT 1000
+          );
+        `);
+      } catch (logErr) {
+        console.error('[logServerError failed]', logErr);
+      }
+    },
+
+    getAdminOverview(today) {
+      const totalUsers = Number(db.prepare('SELECT COUNT(*) AS cnt FROM users').get()?.cnt || 0);
+      const totalRuns = Number(db.prepare('SELECT COUNT(*) AS cnt FROM daily_runs').get()?.cnt || 0);
+      const todayRuns = Number(db.prepare('SELECT COUNT(*) AS cnt FROM daily_runs WHERE play_date = ?').get(today)?.cnt || 0);
+      const activeRuns = Number(db.prepare("SELECT COUNT(*) AS cnt FROM daily_runs WHERE play_date = ? AND status = 'active'").get(today)?.cnt || 0);
+      const totalHands = Number(db.prepare('SELECT COUNT(*) AS cnt FROM hand_logs').get()?.cnt || 0);
+      const totalErrors = Number(db.prepare('SELECT COUNT(*) AS cnt FROM server_error_logs').get()?.cnt || 0);
+      const todayUtcPrefix = new Date().toISOString().slice(0, 10);
+      const recentErrors24h = Number(
+        db.prepare("SELECT COUNT(*) AS cnt FROM server_error_logs WHERE created_at >= datetime('now', '-1 day')").get()?.cnt || 0
+      );
+      let dbSizeBytes = 0;
+      if (dbPath !== ':memory:') {
+        try {
+          dbSizeBytes = fs.statSync(dbPath).size;
+        } catch {
+          dbSizeBytes = 0;
+        }
+      }
+      return {
+        totalUsers,
+        totalRuns,
+        todayRuns,
+        activeRuns,
+        totalHands,
+        totalErrors,
+        recentErrors24h,
+        todayUtcPrefix,
+        dbSizeBytes,
+      };
+    },
+
+    getAdminUsers({ search = '', limit = 100 } = {}) {
+      const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+      const keyword = String(search || '').trim();
+      if (keyword) {
+        const like = `%${keyword}%`;
+        return db.prepare(`
+          SELECT
+            u.id,
+            u.google_sub AS googleSub,
+            u.display_name AS displayName,
+            u.avatar_url AS avatarUrl,
+            u.created_at AS createdAt,
+            u.updated_at AS updatedAt,
+            COUNT(r.id) AS totalRuns,
+            COALESCE(SUM(r.hands_played), 0) AS totalHands,
+            MAX(CASE WHEN r.status = 'cashed_out' THEN r.final_balance ELSE NULL END) AS bestCashout
+          FROM users u
+          LEFT JOIN daily_runs r ON r.user_id = u.id
+          WHERE u.display_name LIKE ? OR u.google_sub LIKE ?
+          GROUP BY u.id
+          ORDER BY u.id DESC
+          LIMIT ?
+        `).all(like, like, safeLimit);
+      }
+      return db.prepare(`
+        SELECT
+          u.id,
+          u.google_sub AS googleSub,
+          u.display_name AS displayName,
+          u.avatar_url AS avatarUrl,
+          u.created_at AS createdAt,
+          u.updated_at AS updatedAt,
+          COUNT(r.id) AS totalRuns,
+          COALESCE(SUM(r.hands_played), 0) AS totalHands,
+          MAX(CASE WHEN r.status = 'cashed_out' THEN r.final_balance ELSE NULL END) AS bestCashout
+        FROM users u
+        LEFT JOIN daily_runs r ON r.user_id = u.id
+        GROUP BY u.id
+        ORDER BY u.id DESC
+        LIMIT ?
+      `).all(safeLimit);
+    },
+
+    getAdminRuns({ date = '', status = '', limit = 100 } = {}) {
+      const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+      const where = [];
+      const params = [];
+      if (date) {
+        where.push('r.play_date = ?');
+        params.push(String(date).trim());
+      }
+      if (status) {
+        where.push('r.status = ?');
+        params.push(String(status).trim());
+      }
+      const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+      params.push(safeLimit);
+      return db.prepare(`
+        SELECT
+          r.id,
+          r.user_id AS userId,
+          u.display_name AS displayName,
+          r.play_date AS playDate,
+          r.status,
+          r.balance,
+          r.peak_balance AS peakBalance,
+          r.final_balance AS finalBalance,
+          r.hands_played AS handsPlayed,
+          r.started_at AS startedAt,
+          r.ended_at AS endedAt
+        FROM daily_runs r
+        JOIN users u ON u.id = r.user_id
+        ${whereSql}
+        ORDER BY r.play_date DESC, r.id DESC
+        LIMIT ?
+      `).all(...params);
+    },
+
+    getAdminHandLogs({ runId = null, limit = 100 } = {}) {
+      const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+      if (runId !== null && runId !== '' && Number.isFinite(Number(runId))) {
+        return db.prepare(`
+          SELECT
+            h.id,
+            h.run_id AS runId,
+            r.play_date AS playDate,
+            u.display_name AS displayName,
+            h.hand_no AS handNo,
+            h.bet,
+            h.outcome,
+            h.net_delta AS netDelta,
+            h.balance_after AS balanceAfter,
+            h.detail_json AS detailJson,
+            h.created_at AS createdAt
+          FROM hand_logs h
+          JOIN daily_runs r ON r.id = h.run_id
+          JOIN users u ON u.id = r.user_id
+          WHERE h.run_id = ?
+          ORDER BY h.hand_no DESC, h.id DESC
+          LIMIT ?
+        `).all(Number(runId), safeLimit);
+      }
+      return db.prepare(`
+        SELECT
+          h.id,
+          h.run_id AS runId,
+          r.play_date AS playDate,
+          u.display_name AS displayName,
+          h.hand_no AS handNo,
+          h.bet,
+          h.outcome,
+          h.net_delta AS netDelta,
+          h.balance_after AS balanceAfter,
+          h.detail_json AS detailJson,
+          h.created_at AS createdAt
+        FROM hand_logs h
+        JOIN daily_runs r ON r.id = h.run_id
+        JOIN users u ON u.id = r.user_id
+        ORDER BY h.id DESC
+        LIMIT ?
+      `).all(safeLimit);
+    },
+
+    getAdminErrorLogs({ limit = 100 } = {}) {
+      const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+      return db.prepare(`
+        SELECT
+          id,
+          level,
+          method,
+          path,
+          status_code AS statusCode,
+          message,
+          stack,
+          created_at AS createdAt
+        FROM server_error_logs
+        ORDER BY id DESC
+        LIMIT ?
+      `).all(safeLimit);
+    },
+
+    clearAdminErrorLogs() {
+      db.exec('DELETE FROM server_error_logs;');
     },
   };
 }
