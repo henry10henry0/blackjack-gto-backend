@@ -96,7 +96,7 @@ export const CHALLENGE_CARDS = {
     id: 'fund',
     name: '資金牌',
     icon: '🧧',
-    desc: '立即獲得當下底注 3 倍的現金資金（下注或行動階段皆可用）',
+    desc: '立即獲得「當下階段最低底注 × 3」的現金（下注、行動或瀕臨破產續命時皆可用，越後期底注越高、補越多！）',
     basePrice: 100,
     weight: 12,
   },
@@ -1123,7 +1123,19 @@ export class ChallengeBlackjackGame {
       dealerTotal: evaluateHandTotal(this.dealerCards).total,
     };
 
-    // 每 5 手觸發里程碑（三選一＋商店＋賣卡續命）
+    // 優先檢查餘額是否不足下一手底注（即使剛好滿 5 手也不可進商店）
+    const nextMinBet = this.getMinBet();
+    if (this.bankroll < nextMinBet) {
+      if (this.bag.length > 0) {
+        this.phase = 'rescue';
+        this.statusMessage = `⚠️ 餘額 ($${this.bankroll}) 不足下階段底注 ($${nextMinBet})！可賣出功能牌或使用資金牌續命`;
+      } else {
+        this.phase = 'settled';
+      }
+      return;
+    }
+
+    // 餘額足夠時，每 5 手觸發里程碑（三選一＋商店）
     if (this.handsPlayed > 0 && this.handsPlayed % HANDS_PER_STAGE === 0) {
       const stageNumber = this.handsPlayed / HANDS_PER_STAGE;
       const priceMultiplier = roundCents(1 + (stageNumber - 1) * 0.25);
@@ -1230,6 +1242,68 @@ export class ChallengeBlackjackGame {
     this.milestone = null;
     this.startNewBettingRound();
     return { ok: true };
+  }
+
+  // ---- 瀕臨破產續命（餘額不足底注且背包仍有卡時觸發） ----
+
+  _checkRescueOutcome() {
+    const minBet = this.getMinBet();
+    if (this.bankroll >= minBet) {
+      this.startNewBettingRound();
+      this.statusMessage = `🎉 續命成功！目前現金 $${this.bankroll} 已達底注 $${minBet}，請繼續挑戰`;
+      return { rescued: true, busted: false };
+    }
+    if (this.bag.length === 0) {
+      this.phase = 'settled';
+      return { rescued: false, busted: true };
+    }
+    this.statusMessage = `⚠️ 餘額 ($${this.bankroll}) 仍不足底注 ($${minBet})，請再賣卡／用資金牌或放棄結束`;
+    return { rescued: false, busted: false };
+  }
+
+  rescueSellCard(bagIndex) {
+    if (this.phase !== 'rescue') {
+      return { ok: false, error: '目前不在瀕臨破產續命階段' };
+    }
+    const idx = Number(bagIndex);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= this.bag.length) {
+      return { ok: false, error: '無效的背包格子' };
+    }
+    const cardId = this.bag[idx];
+    const card = CHALLENGE_CARDS[cardId];
+    const mult = roundCents(1 + (this.getStage() - 1) * 0.25);
+    const refund = Math.floor(Math.round(card.basePrice * mult) * 0.25);
+    this.bag.splice(idx, 1);
+    this.bankroll = roundCents(this.bankroll + refund);
+    const outcome = this._checkRescueOutcome();
+    return { ok: true, cardId, refund, ...outcome };
+  }
+
+  rescueUseFundCard(bagIndex) {
+    if (this.phase !== 'rescue') {
+      return { ok: false, error: '目前不在瀕臨破產續命階段' };
+    }
+    const idx = Number(bagIndex);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= this.bag.length) {
+      return { ok: false, error: '無效的背包格子' };
+    }
+    if (this.bag[idx] !== 'fund') {
+      return { ok: false, error: '續命階段僅能直接發動資金牌，其餘卡片請點選賣出' };
+    }
+    const gain = roundCents(this.getMinBet() * 3);
+    this.bag.splice(idx, 1);
+    this.cardsUsedCount += 1;
+    this.bankroll = roundCents(this.bankroll + gain);
+    const outcome = this._checkRescueOutcome();
+    return { ok: true, cardId: 'fund', gain, ...outcome };
+  }
+
+  giveUpRescue() {
+    if (this.phase !== 'rescue') {
+      return { ok: false, error: '目前不在瀕臨破產續命階段' };
+    }
+    this.phase = 'settled';
+    return { ok: true, busted: true };
   }
 }
 

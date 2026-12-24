@@ -169,7 +169,11 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
       });
     }
 
-    const isBusted = checkBust && game.phase !== 'milestone' && game.bankroll < game.getMinBet();
+    const isBusted =
+      checkBust &&
+      game.phase !== 'milestone' &&
+      game.phase !== 'rescue' &&
+      game.bankroll < game.getMinBet();
     const nextStatus = isBusted ? 'busted' : 'active';
     if (isBusted) {
       game.statusMessage = `籌碼 ($${game.bankroll}) 低於目前底注 ($${game.getMinBet()})，挑戰結束！本次存活 ${game.handsPlayed} 手`;
@@ -786,6 +790,41 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
           const updatedRun = persistChallengeState(run, game, {
             roundSettled: false,
             checkBust,
+          });
+          return sendJson(req, res, 200, {
+            serverDate: today,
+            ...formatChallengeRunResponse(updatedRun, game),
+          });
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/challenge/rescue') {
+        return await withUserLock(user.id, async () => {
+          const run = db.getActiveChallengeRun(user.id);
+          if (!run) {
+            return sendJson(req, res, 409, { error: '目前沒有進行中的挑戰局' });
+          }
+          const body = await readJsonBody(req);
+          const action = String(body.action || '').toLowerCase();
+          const game = deserializeChallengeGame(run.game_state_json);
+
+          let resRescue;
+          if (action === 'sell_card') {
+            resRescue = game.rescueSellCard(body.index);
+          } else if (action === 'use_fund') {
+            resRescue = game.rescueUseFundCard(body.index);
+          } else if (action === 'give_up') {
+            resRescue = game.giveUpRescue();
+          } else {
+            return sendJson(req, res, 400, { error: '不支援的續命操作' });
+          }
+
+          if (!resRescue.ok) {
+            return sendJson(req, res, 400, { error: resRescue.error });
+          }
+          const updatedRun = persistChallengeState(run, game, {
+            roundSettled: false,
+            checkBust: true,
           });
           return sendJson(req, res, 200, {
             serverDate: today,
