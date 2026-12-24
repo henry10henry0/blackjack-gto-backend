@@ -41,7 +41,6 @@ export function createConfig(overrides = {}) {
     DB_PATH: dbPath,
     JWT_SECRET: overrides.JWT_SECRET ?? process.env.JWT_SECRET ?? 'dev-only-secret-change-in-production',
     GOOGLE_CLIENT_ID: String(overrides.GOOGLE_CLIENT_ID ?? process.env.GOOGLE_CLIENT_ID ?? '').trim(),
-    DEV_MOCK_LOGIN: String(overrides.DEV_MOCK_LOGIN ?? process.env.DEV_MOCK_LOGIN ?? 'true').toLowerCase() === 'true',
     ALLOWED_ORIGIN: String(overrides.ALLOWED_ORIGIN ?? process.env.ALLOWED_ORIGIN ?? '*').trim(),
 
     // 每日生存模式固定規則常數

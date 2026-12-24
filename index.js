@@ -213,7 +213,6 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
           serverDate: today,
           timezone: 'Asia/Taipei (UTC+8)',
           googleClientId: cfg.GOOGLE_CLIENT_ID || null,
-          devMockLogin: cfg.DEV_MOCK_LOGIN,
           rules: {
             initialBalance: cfg.INITIAL_BALANCE,
             minBet: cfg.MIN_BET,
@@ -238,34 +237,7 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
         });
       }
 
-      // 3. 開發模式 Mock 登入（僅 DEV_MOCK_LOGIN=true 時開放）
-      if (req.method === 'POST' && pathname === '/api/auth/mock') {
-        if (!cfg.DEV_MOCK_LOGIN) {
-          return sendJson(req, res, 403, { error: '正式環境已停用開發測試登入' });
-        }
-        const body = await readJsonBody(req);
-        const name = String(body.name || '').trim().slice(0, 30);
-        if (!name) {
-          return sendJson(req, res, 400, { error: '請輸入測試暱稱' });
-        }
-        const sub = `mock:${name.toLowerCase()}`;
-        const user = db.upsertUser({
-          googleSub: sub,
-          displayName: name,
-          avatarUrl: null,
-        });
-        const token = signSessionToken({ uid: user.id }, cfg.JWT_SECRET, cfg.TOKEN_TTL_SECONDS);
-        return sendJson(req, res, 200, {
-          token,
-          user: {
-            id: user.id,
-            displayName: user.display_name,
-            avatarUrl: user.avatar_url,
-          },
-        });
-      }
-
-      // 4. 公開排行榜（今日榜 + 歷史最高單日榜）
+      // 3. 公開排行榜（今日榜 + 歷史最高單日榜）
       if (req.method === 'GET' && pathname === '/api/leaderboard') {
         const queryDate = url.searchParams.get('date') || today;
         const daily = db.getDailyLeaderboard(queryDate, 50);
@@ -471,7 +443,6 @@ if (isMain) {
   server.listen(config.PORT, config.HOST, () => {
     console.log(`[blackjack-backend] Running on http://${config.HOST}:${config.PORT}`);
     console.log(`[blackjack-backend] DB: ${config.DB_PATH}`);
-    console.log(`[blackjack-backend] DEV_MOCK_LOGIN: ${config.DEV_MOCK_LOGIN}`);
     console.log(`[blackjack-backend] ALLOWED_ORIGIN: ${config.ALLOWED_ORIGIN}`);
   });
 }
