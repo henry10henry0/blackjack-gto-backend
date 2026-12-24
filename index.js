@@ -17,6 +17,14 @@ import {
   summarizeRoundForLog,
   roundCents,
 } from './gameEngine.js';
+import {
+  CHALLENGE_CARDS,
+  ChallengeBlackjackGame,
+  serializeChallengeGame,
+  deserializeChallengeGame,
+  buildChallengeClientState,
+  summarizeChallengeRoundForLog,
+} from './challengeEngine.js';
 
 function readJsonBody(req, maxBytes = 64 * 1024) {
   return new Promise((resolve, reject) => {
@@ -111,6 +119,73 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
   }
 
   const DAILY_MAX_RUNS = cfg.DAILY_MAX_RUNS || 3;
+
+  function formatChallengeRunResponse(run, game) {
+    if (!run) {
+      return {
+        hasRun: false,
+        canStart: true,
+        run: null,
+        table: null,
+        cardCatalog: CHALLENGE_CARDS,
+      };
+    }
+    const isActive = run.status === 'active';
+    const tableState = game ? buildChallengeClientState(game) : null;
+    return {
+      hasRun: true,
+      canStart: !isActive,
+      run: {
+        id: run.id,
+        playDate: run.play_date,
+        status: run.status,
+        balance: run.balance,
+        peakBalance: run.peak_balance,
+        handsPlayed: run.hands_played,
+        cardsUsed: run.cards_used,
+        startedAt: run.started_at,
+        endedAt: run.ended_at,
+      },
+      table: tableState,
+      cardCatalog: CHALLENGE_CARDS,
+    };
+  }
+
+  function persistChallengeState(run, game, { roundSettled = false, checkBust = true } = {}) {
+    const now = new Date().toISOString();
+    const nextPeak = Math.max(run.peak_balance, game.bankroll);
+
+    if (roundSettled) {
+      const logSummary = summarizeChallengeRoundForLog(game);
+      db.insertChallengeHandLog({
+        runId: run.id,
+        handNo: game.handsPlayed,
+        minBet: logSummary.minBet,
+        bet: logSummary.bet,
+        outcome: logSummary.outcome,
+        netDelta: logSummary.netDelta,
+        balanceAfter: logSummary.balanceAfter,
+        detail: logSummary.detail,
+      });
+    }
+
+    const isBusted = checkBust && game.phase !== 'milestone' && game.bankroll < game.getMinBet();
+    const nextStatus = isBusted ? 'busted' : 'active';
+    if (isBusted) {
+      game.statusMessage = `籌碼 ($${game.bankroll}) 低於目前底注 ($${game.getMinBet()})，挑戰結束！本次存活 ${game.handsPlayed} 手`;
+    }
+
+    const updatedRun = db.updateChallengeRun(run.id, {
+      status: nextStatus,
+      balance: game.bankroll,
+      peakBalance: nextPeak,
+      handsPlayed: game.handsPlayed,
+      cardsUsed: game.cardsUsedCount,
+      gameStateJson: serializeChallengeGame(game),
+      endedAt: isBusted ? now : null,
+    });
+    return updatedRun;
+  }
 
   function formatRunResponse(run, game, todaySummary = null) {
     const runsUsedToday = todaySummary ? todaySummary.count : (run ? 1 : 0);
@@ -363,6 +438,20 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
         });
       }
 
+      // 3b. 挑戰模式公開排行榜（今日榜 + 歷史總榜）
+      if (req.method === 'GET' && pathname === '/api/challenge/leaderboard') {
+        const queryDate = url.searchParams.get('date') || today;
+        const limit = Number(url.searchParams.get('limit')) || 50;
+        const todayEntries = db.getChallengeDailyLeaderboard(queryDate, limit);
+        const allTimeEntries = db.getChallengeAllTimeLeaderboard(limit);
+        return sendJson(req, res, 200, {
+          playDate: queryDate,
+          serverDate: today,
+          today: todayEntries,
+          allTime: allTimeEntries,
+        });
+      }
+
       // --- 以下端點皆需登入 ---
       const user = authenticate(req);
       if (!user) {
@@ -544,6 +633,163 @@ export function createSurvivalApp(customConfig = {}, deps = {}) {
           return sendJson(req, res, 200, {
             serverDate: today,
             ...formatRunResponse(updatedRun, game, summary),
+          });
+        });
+      }
+
+      // ============================================================
+      // 挑戰模式（Challenge Mode）API
+      // ============================================================
+
+      if (req.method === 'GET' && pathname === '/api/challenge/current') {
+        const run = db.getActiveChallengeRun(user.id) || db.getLatestChallengeRun(user.id);
+        const game = run ? deserializeChallengeGame(run.game_state_json) : null;
+        return sendJson(req, res, 200, {
+          serverDate: today,
+          ...formatChallengeRunResponse(run, game),
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/challenge/history') {
+        const limit = Number(url.searchParams.get('limit')) || 30;
+        const history = db.getChallengeUserHistory(user.id, limit);
+        return sendJson(req, res, 200, { history });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/challenge/start') {
+        return await withUserLock(user.id, async () => {
+          const active = db.getActiveChallengeRun(user.id);
+          if (active) {
+            return sendJson(req, res, 409, { error: '已有進行中的挑戰局，請繼續完成' });
+          }
+          const game = new ChallengeBlackjackGame(1000);
+          const run = db.createChallengeRun({
+            userId: user.id,
+            playDate: today,
+            balance: game.bankroll,
+            gameStateJson: serializeChallengeGame(game),
+          });
+          return sendJson(req, res, 200, {
+            serverDate: today,
+            ...formatChallengeRunResponse(run, game),
+          });
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/challenge/bet') {
+        return await withUserLock(user.id, async () => {
+          const run = db.getActiveChallengeRun(user.id);
+          if (!run) {
+            return sendJson(req, res, 409, { error: '目前沒有進行中的挑戰局，請先開始挑戰' });
+          }
+          const body = await readJsonBody(req);
+          const game = deserializeChallengeGame(run.game_state_json);
+          const resDeal = game.placeBetAndDeal(body.amount);
+          if (!resDeal.ok) {
+            return sendJson(req, res, 400, { error: resDeal.error });
+          }
+          const updatedRun = persistChallengeState(run, game, {
+            roundSettled: Boolean(resDeal.roundSettled),
+            checkBust: Boolean(resDeal.roundSettled),
+          });
+          return sendJson(req, res, 200, {
+            serverDate: today,
+            ...formatChallengeRunResponse(updatedRun, game),
+          });
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/challenge/action') {
+        return await withUserLock(user.id, async () => {
+          const run = db.getActiveChallengeRun(user.id);
+          if (!run) {
+            return sendJson(req, res, 409, { error: '目前沒有進行中的挑戰局' });
+          }
+          const body = await readJsonBody(req);
+          const action = String(body.action || '').toLowerCase();
+          const game = deserializeChallengeGame(run.game_state_json);
+
+          let resAct;
+          if (action === 'hit') resAct = game.hit();
+          else if (action === 'stand') resAct = game.stand();
+          else if (action === 'double') resAct = game.double();
+          else if (action === 'split') resAct = game.split();
+          else if (action === 'continue_ace_check') resAct = game.resolveAceCheck();
+          else return sendJson(req, res, 400, { error: '不支援的操作類型' });
+
+          if (!resAct.ok) {
+            return sendJson(req, res, 400, { error: resAct.error });
+          }
+          const updatedRun = persistChallengeState(run, game, {
+            roundSettled: Boolean(resAct.roundSettled),
+            checkBust: Boolean(resAct.roundSettled),
+          });
+          return sendJson(req, res, 200, {
+            serverDate: today,
+            ...formatChallengeRunResponse(updatedRun, game),
+          });
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/challenge/use-card') {
+        return await withUserLock(user.id, async () => {
+          const run = db.getActiveChallengeRun(user.id);
+          if (!run) {
+            return sendJson(req, res, 409, { error: '目前沒有進行中的挑戰局' });
+          }
+          const body = await readJsonBody(req);
+          const game = deserializeChallengeGame(run.game_state_json);
+          const resCard = game.useSkillCard(body.bagIndex, { rank: body.rank });
+          if (!resCard.ok) {
+            return sendJson(req, res, 400, { error: resCard.error });
+          }
+          const updatedRun = persistChallengeState(run, game, {
+            roundSettled: Boolean(resCard.roundSettled),
+            checkBust: Boolean(resCard.roundSettled),
+          });
+          return sendJson(req, res, 200, {
+            serverDate: today,
+            usedCard: resCard.usedCard,
+            ...formatChallengeRunResponse(updatedRun, game),
+          });
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/challenge/milestone') {
+        return await withUserLock(user.id, async () => {
+          const run = db.getActiveChallengeRun(user.id);
+          if (!run) {
+            return sendJson(req, res, 409, { error: '目前沒有進行中的挑戰局' });
+          }
+          const body = await readJsonBody(req);
+          const action = String(body.action || '').toLowerCase();
+          const game = deserializeChallengeGame(run.game_state_json);
+
+          let resMs;
+          let checkBust = false;
+          if (action === 'pick_draft') {
+            resMs = game.pickDraftCard(body.index);
+          } else if (action === 'buy_shop') {
+            resMs = game.buyShopCard(body.index);
+          } else if (action === 'sell_card') {
+            resMs = game.sellBagCard(body.index);
+          } else if (action === 'finish') {
+            resMs = game.finishMilestone();
+            checkBust = true;
+          } else {
+            return sendJson(req, res, 400, { error: '不支援的里程碑操作' });
+          }
+
+          if (!resMs.ok) {
+            return sendJson(req, res, 400, { error: resMs.error });
+          }
+          const updatedRun = persistChallengeState(run, game, {
+            roundSettled: false,
+            checkBust,
+          });
+          return sendJson(req, res, 200, {
+            serverDate: today,
+            ...formatChallengeRunResponse(updatedRun, game),
           });
         });
       }

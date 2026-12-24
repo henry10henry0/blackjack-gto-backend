@@ -92,6 +92,45 @@ export function createDatabase(dbPath) {
 
     CREATE INDEX IF NOT EXISTS idx_server_error_logs_created
       ON server_error_logs(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS challenge_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      play_date TEXT NOT NULL,
+      status TEXT NOT NULL,
+      balance REAL NOT NULL,
+      peak_balance REAL NOT NULL,
+      hands_played INTEGER NOT NULL DEFAULT 0,
+      cards_used INTEGER NOT NULL DEFAULT 0,
+      game_state_json TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      ended_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_challenge_runs_user_status
+      ON challenge_runs(user_id, status, id DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_challenge_runs_date_rank
+      ON challenge_runs(play_date, status, hands_played DESC, peak_balance DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_challenge_runs_alltime_rank
+      ON challenge_runs(status, hands_played DESC, peak_balance DESC);
+
+    CREATE TABLE IF NOT EXISTS challenge_hand_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id INTEGER NOT NULL REFERENCES challenge_runs(id),
+      hand_no INTEGER NOT NULL,
+      min_bet REAL NOT NULL,
+      bet REAL NOT NULL,
+      outcome TEXT NOT NULL,
+      net_delta REAL NOT NULL,
+      balance_after REAL NOT NULL,
+      detail_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_challenge_hand_logs_run
+      ON challenge_hand_logs(run_id, hand_no);
   `);
 
   // 自動無痛遷移：若舊表仍有 UNIQUE(user_id, play_date)，於交易內重建移除並完整保留資料與 id
@@ -571,6 +610,163 @@ export function createDatabase(dbPath) {
 
     clearAdminErrorLogs() {
       db.exec('DELETE FROM server_error_logs;');
+    },
+
+    // ========================
+    // 挑戰模式（Challenge Mode）
+    // ========================
+
+    getActiveChallengeRun(userId) {
+      return db.prepare(`
+        SELECT * FROM challenge_runs
+        WHERE user_id = ? AND status = 'active'
+        ORDER BY id DESC
+        LIMIT 1
+      `).get(userId) || null;
+    },
+
+    getLatestChallengeRun(userId) {
+      return db.prepare(`
+        SELECT * FROM challenge_runs
+        WHERE user_id = ?
+        ORDER BY id DESC
+        LIMIT 1
+      `).get(userId) || null;
+    },
+
+    createChallengeRun({ userId, playDate, balance, gameStateJson }) {
+      const now = new Date().toISOString();
+      const res = db.prepare(`
+        INSERT INTO challenge_runs (
+          user_id, play_date, status, balance, peak_balance,
+          hands_played, cards_used, game_state_json, started_at, ended_at
+        ) VALUES (?, ?, 'active', ?, ?, 0, 0, ?, ?, NULL)
+      `).run(userId, playDate, balance, balance, gameStateJson, now);
+      return db.prepare('SELECT * FROM challenge_runs WHERE id = ?').get(res.lastInsertRowid);
+    },
+
+    updateChallengeRun(runId, { status, balance, peakBalance, handsPlayed, cardsUsed, gameStateJson, endedAt = null }) {
+      db.prepare(`
+        UPDATE challenge_runs
+        SET status = ?,
+            balance = ?,
+            peak_balance = ?,
+            hands_played = ?,
+            cards_used = ?,
+            game_state_json = ?,
+            ended_at = ?
+        WHERE id = ?
+      `).run(status, balance, peakBalance, handsPlayed, cardsUsed, gameStateJson, endedAt, runId);
+      return db.prepare('SELECT * FROM challenge_runs WHERE id = ?').get(runId);
+    },
+
+    insertChallengeHandLog({ runId, handNo, minBet, bet, outcome, netDelta, balanceAfter, detail }) {
+      const now = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO challenge_hand_logs (
+          run_id, hand_no, min_bet, bet, outcome, net_delta, balance_after, detail_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(runId, handNo, minBet, bet, outcome, netDelta, balanceAfter, JSON.stringify(detail), now);
+    },
+
+    getChallengeDailyLeaderboard(playDate, limit = 50) {
+      const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+      return db.prepare(`
+        SELECT
+          ranked.runId,
+          ranked.userId,
+          ranked.displayName,
+          ranked.avatarUrl,
+          ranked.playDate,
+          ranked.status,
+          ranked.handsPlayed,
+          ranked.peakBalance,
+          ranked.cardsUsed,
+          ranked.endedAt
+        FROM (
+          SELECT
+            r.id AS runId,
+            r.user_id AS userId,
+            u.display_name AS displayName,
+            u.avatar_url AS avatarUrl,
+            r.play_date AS playDate,
+            r.status,
+            r.hands_played AS handsPlayed,
+            r.peak_balance AS peakBalance,
+            r.cards_used AS cardsUsed,
+            r.ended_at AS endedAt,
+            ROW_NUMBER() OVER (
+              PARTITION BY r.user_id
+              ORDER BY r.hands_played DESC, r.peak_balance DESC, r.ended_at ASC
+            ) AS rn
+          FROM challenge_runs r
+          JOIN users u ON u.id = r.user_id
+          WHERE r.play_date = ? AND r.status = 'busted'
+        ) ranked
+        WHERE ranked.rn = 1
+        ORDER BY ranked.handsPlayed DESC, ranked.peakBalance DESC, ranked.endedAt ASC
+        LIMIT ?
+      `).all(playDate, safeLimit);
+    },
+
+    getChallengeAllTimeLeaderboard(limit = 50) {
+      const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+      return db.prepare(`
+        SELECT
+          ranked.runId,
+          ranked.userId,
+          ranked.displayName,
+          ranked.avatarUrl,
+          ranked.playDate,
+          ranked.status,
+          ranked.handsPlayed,
+          ranked.peakBalance,
+          ranked.cardsUsed,
+          ranked.endedAt
+        FROM (
+          SELECT
+            r.id AS runId,
+            r.user_id AS userId,
+            u.display_name AS displayName,
+            u.avatar_url AS avatarUrl,
+            r.play_date AS playDate,
+            r.status,
+            r.hands_played AS handsPlayed,
+            r.peak_balance AS peakBalance,
+            r.cards_used AS cardsUsed,
+            r.ended_at AS endedAt,
+            ROW_NUMBER() OVER (
+              PARTITION BY r.user_id
+              ORDER BY r.hands_played DESC, r.peak_balance DESC, r.ended_at ASC
+            ) AS rn
+          FROM challenge_runs r
+          JOIN users u ON u.id = r.user_id
+          WHERE r.status = 'busted'
+        ) ranked
+        WHERE ranked.rn = 1
+        ORDER BY ranked.handsPlayed DESC, ranked.peakBalance DESC, ranked.endedAt ASC
+        LIMIT ?
+      `).all(safeLimit);
+    },
+
+    getChallengeUserHistory(userId, limit = 30) {
+      const safeLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
+      return db.prepare(`
+        SELECT
+          id AS runId,
+          play_date AS playDate,
+          status,
+          balance,
+          peak_balance AS peakBalance,
+          hands_played AS handsPlayed,
+          cards_used AS cardsUsed,
+          started_at AS startedAt,
+          ended_at AS endedAt
+        FROM challenge_runs
+        WHERE user_id = ?
+        ORDER BY id DESC
+        LIMIT ?
+      `).all(userId, safeLimit);
     },
   };
 }
