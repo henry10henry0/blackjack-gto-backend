@@ -151,7 +151,7 @@ export function createDatabase(dbPath) {
       JOIN users u ON u.id = r.user_id
       WHERE r.play_date = ?
         AND r.status IN ('cashed_out', 'busted', 'expired')
-      ORDER BY r.final_balance DESC, r.hands_played ASC, r.ended_at ASC
+      ORDER BY r.final_balance DESC, r.hands_played ASC, r.peak_balance DESC, r.ended_at ASC
       LIMIT ?
     `),
     dailyActiveCount: db.prepare(`
@@ -172,7 +172,7 @@ export function createDatabase(dbPath) {
       FROM daily_runs r
       JOIN users u ON u.id = r.user_id
       WHERE r.status IN ('cashed_out', 'busted', 'expired')
-      ORDER BY r.final_balance DESC, r.hands_played ASC, r.ended_at ASC
+      ORDER BY r.final_balance DESC, r.hands_played ASC, r.peak_balance DESC, r.ended_at ASC
       LIMIT ?
     `),
     userHistory: db.prepare(`
