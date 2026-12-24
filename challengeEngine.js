@@ -488,9 +488,9 @@ export class ChallengeBlackjackGame {
 
     this.handsPlayed = 0;
     this.cardsUsedCount = 0;
-    this.bag = ['probability']; // 開局即贈送 1 張機率牌（上限 BAG_MAX_SIZE = 5）
+    this.bag = []; // 開局透過免費三選一取得起始功能牌（上限 BAG_MAX_SIZE = 5）
 
-    this.phase = 'betting'; // 'betting' | 'player' | 'settled' | 'milestone'
+    this.phase = 'milestone'; // 'betting' | 'ace_check' | 'player' | 'settled' | 'milestone'
     this.dealerCards = [];
     this.dealerHoleRevealed = false;
     this.hands = [];
@@ -504,11 +504,19 @@ export class ChallengeBlackjackGame {
     this.forceDealerExtraDraw = false;
     this.midasActive = false;
 
-    // 每 5 手里程碑（三選一 + 商店）
-    this.milestone = null;
+    // 開局即觸發免費三選一（不開商店），選完自動進入牌桌
+    this.milestone = {
+      isOpeningDraft: true,
+      stageNumber: 0,
+      priceMultiplier: 1,
+      nextMinBet: MIN_BET_BASE,
+      draftOptions: drawWeightedDistinctCards(3),
+      draftPicked: false,
+      shopItems: [],
+    };
 
     this.roundSummary = null;
-    this.statusMessage = '請下注開始挑戰（目前底注 $50）';
+    this.statusMessage = '🎁 開局獎勵！請從 3 張功能牌中免費挑選 1 張開始挑戰';
   }
 
   getStage() {
@@ -1163,6 +1171,10 @@ export class ChallengeBlackjackGame {
     const cardId = this.milestone.draftOptions[idx];
     this.bag.push(cardId);
     this.milestone.draftPicked = true;
+    if (this.milestone.isOpeningDraft) {
+      this.milestone = null;
+      this.startNewBettingRound();
+    }
     return { ok: true, cardId };
   }
 
